@@ -11,6 +11,7 @@ This is a complete Proof of Concept (POC) for implementing Change Data Capture (
 
 ## 📚 Documentation
 
+- **[SCHEMA_AUTOMATION.md](SCHEMA_AUTOMATION.md)** - ⭐ How schemas auto-sync when DB changes
 - **[AVRO_GUIDE.md](AVRO_GUIDE.md)** - Complete guide to Avro schema workflow
 - **[IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md)** - Technical implementation details
 - **[EXAMPLE_OUTPUT.md](EXAMPLE_OUTPUT.md)** - Sample consumer output for different events
@@ -278,9 +279,55 @@ curl http://localhost:8081/subjects/cdc.public.customers-value/versions/latest |
 
 The consumer uses strongly-typed Go structs generated from Avro schemas for better type safety and performance.
 
+#### Automatic Schema Fetching
+
+When the database schema changes, Debezium automatically registers the new Avro schema to Schema Registry. Your consumer can then automatically fetch and generate code:
+
+```bash
+cd consumer
+
+# Fetch schemas from Registry and generate Go code
+./fetch-and-generate.sh
+```
+
+**This will:**
+1. Connect to Schema Registry
+2. Fetch latest schemas for all CDC topics
+3. Save schemas to `consumer/schemas/` directory
+4. Generate type-safe Go code in `consumer/generated/`
+
+#### Watch for Automatic Regeneration
+
+For development, you can watch for schema changes and auto-regenerate:
+
+```bash
+cd consumer
+./watch-schemas.sh
+```
+
+This monitors Schema Registry every 30 seconds and regenerates Go code when schemas change.
+
+#### Workflow Example
+
+```bash
+# Terminal 1: Watch for changes
+cd consumer && ./watch-schemas.sh
+
+# Terminal 2: Change database schema
+docker exec -it cdc-postgres psql -U postgres -d cdc_demo
+ALTER TABLE customers ADD COLUMN phone VARCHAR(20);
+INSERT INTO customers (name, email, phone) VALUES ('Test', 'test@test.com', '123-456');
+
+# Terminal 1 will automatically:
+# - Detect new schema in Registry
+# - Fetch the updated schema
+# - Regenerate Go code with the new 'phone' field
+# - Your consumer now has access to the new field!
+```
+
 #### 1. Avro Schema Files
 
-Schemas are defined in `consumer/schemas/`:
+Schemas are automatically fetched from Schema Registry and saved to `consumer/schemas/`:
 - `customer.avsc` - Customer table schema
 - `order.avsc` - Order table schema  
 - `order_item.avsc` - OrderItem table schema
@@ -291,12 +338,12 @@ These schemas match the structure of CDC events from Debezium, including metadat
 
 ```bash
 cd consumer
-./generate.sh
+./fetch-and-generate.sh
 ```
 
 This generates type-safe Go code in the `consumer/generated/` directory using `gogen-avro`.
 
-#### 3. Fetch Schemas from Registry
+#### 3. Fetch Schemas from Registry Manually
 
 You can also extract schemas directly from the Schema Registry:
 

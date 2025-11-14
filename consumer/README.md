@@ -17,38 +17,86 @@ go install github.com/actgardner/gogen-avro/v10/cmd/...@latest
 
 This consumer uses strongly-typed Go structs generated from Avro schemas instead of generic deserialization.
 
-### 1. Define Avro Schemas
+### Automatic Schema Fetching from Schema Registry
 
-Avro schemas are defined in `schemas/` directory:
-- `schemas/customer.avsc` - Customer table schema
-- `schemas/order.avsc` - Order table schema
-- `schemas/order_item.avsc` - OrderItem table schema
+The schemas are **automatically fetched from the Schema Registry** (populated by Debezium), not manually defined. This ensures your consumer always stays in sync with the actual database schema.
 
-### 2. Generate Go Code from Avro Schemas
+### 1. How It Works
 
-Run the generation script:
+```
+Database Schema Changes
+    ↓
+Debezium captures changes
+    ↓
+Debezium registers Avro schema to Schema Registry
+    ↓
+fetch-and-generate.sh pulls schema from Registry
+    ↓
+gogen-avro generates Go code
+    ↓
+Consumer uses type-safe structs
+```
+
+### 2. Generate Go Code from Live Schemas
+
+After Debezium is running and has captured at least one change:
 
 ```bash
-./generate.sh
+./fetch-and-generate.sh
+```
+
+This script will:
+1. ✅ Connect to Schema Registry at `http://localhost:8081`
+2. ✅ Fetch schemas for `customers`, `orders`, and `order_items` topics
+3. ✅ Save schemas to `schemas/` directory
+4. ✅ Install `gogen-avro` if needed
+5. ✅ Generate type-safe Go code in `generated/` directory
+
+### 3. Watch for Schema Changes (Auto-regenerate)
+
+For continuous development where schemas might change:
+
+```bash
+./watch-schemas.sh
 ```
 
 This will:
-1. Install `gogen-avro` if not already installed
-2. Generate Go structs from Avro schemas into the `generated/` directory
-3. Create type-safe Go code with proper Avro serialization/deserialization
+- Monitor Schema Registry every 30 seconds
+- Automatically regenerate Go code when schemas change
+- Keep your code in sync with database changes
 
-The generated code will be in `generated/` and includes:
-- `customer.go` - Customer struct and methods
-- `order.go` - Order struct and methods
-- `order_item.go` - OrderItem struct and methods
+**Workflow:**
+```bash
+# Terminal 1: Watch for schema changes
+cd consumer
+./watch-schemas.sh
 
-### 3. Update Schemas
+# Terminal 2: Make database changes
+docker exec -it cdc-postgres psql -U postgres -d cdc_demo
+ALTER TABLE customers ADD COLUMN phone VARCHAR(20);
 
-If you need to modify the schemas:
+# Terminal 1 will detect the change and regenerate code automatically!
+```
 
-1. Edit the `.avsc` files in `schemas/` directory
-2. Re-run `./generate.sh` to regenerate Go code
-3. Update the parsing logic in `main.go` if field names/types changed
+### 4. Manual Schema Definition (Optional)
+
+If you want to define schemas manually (not recommended), you can create `.avsc` files in `schemas/`:
+
+**Example: `schemas/customer.avsc`**
+```json
+{
+  "namespace": "cdc.public.customers",
+  "type": "record",
+  "name": "Customer",
+  "fields": [
+    {"name": "id", "type": "int"},
+    {"name": "name", "type": "string"},
+    {"name": "email", "type": "string"}
+  ]
+}
+```
+
+Then run the old generate script that uses local files.
 
 ## Installation
 

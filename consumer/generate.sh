@@ -1,20 +1,9 @@
 #!/bin/bash
 
-# Install gogen-avro if not already installed
-if ! command -v gogen-avro &> /dev/null; then
-    echo "📦 Installing gogen-avro..."
-    go install github.com/actgardner/gogen-avro/v10/cmd/...@latest
-fi
+# This script now calls the fetch-and-generate script
+# which automatically pulls schemas from Schema Registry
 
-# Create generated directory
-mkdir -p generated
+echo "🔄 Fetching schemas from Schema Registry and generating Go code..."
+echo ""
 
-# Generate Go code from Avro schemas
-echo "🔄 Generating Go code from Avro schemas..."
-
-gogen-avro --package=generated generated schemas/customer.avsc
-gogen-avro --package=generated generated schemas/order.avsc
-gogen-avro --package=generated generated schemas/order_item.avsc
-
-echo "✅ Code generation completed!"
-echo "📁 Generated files are in the 'generated' directory"
+./fetch-and-generate.sh
