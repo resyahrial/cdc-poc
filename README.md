@@ -6,6 +6,47 @@ This is a complete Proof of Concept (POC) for implementing Change Data Capture (
 - **Apache Kafka** - message broker for streaming events
 - **Avro** - serialization format for data
 - **Confluent Schema Registry** - for managing Avro schemas
+- **Watermill** - Go message routing library
+- **Type-safe Avro** - Generated Go structs from schemas
+
+## 📚 Documentation
+
+- **[AVRO_GUIDE.md](AVRO_GUIDE.md)** - Complete guide to Avro schema workflow
+- **[IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md)** - Technical implementation details
+- **[EXAMPLE_OUTPUT.md](EXAMPLE_OUTPUT.md)** - Sample consumer output for different events
+- **[consumer/README.md](consumer/README.md)** - Consumer-specific documentation
+
+## 🚀 Quick Start (TL;DR)
+
+**Option 1: One-command setup**
+```bash
+./setup-all.sh
+# Then run: cd consumer && go run main.go
+```
+
+**Option 2: Using Makefile**
+```bash
+make up          # Start services
+make setup       # Setup connector (wait 30s after 'make up')
+make consumer    # Run consumer
+```
+
+**Option 3: Test quickly**
+```bash
+# 1. Start all services
+make up
+
+# 2. Setup connector (wait 30 seconds first)
+make setup
+
+# 3. Run consumer
+make consumer
+
+# 4. In another terminal, test CDC
+make test-insert
+```
+
+Watch the consumer terminal for CDC events!
 
 ## Architecture
 
@@ -29,16 +70,45 @@ Consumer Applications (Node.js / Python)
 4. **Schema Registry** - Manages Avro schemas
 5. **Kafka Connect** - Runs Debezium PostgreSQL connector
 6. **Kafka UI** - Web interface for monitoring
-7. **Consumer Applications** - Example consumers in Node.js and Python
+7. **Consumer Application** - Go-based consumer with Avro support
 
 ## Prerequisites
 
 - Docker and Docker Compose
-- Node.js (for Node.js consumer)
-- Python 3.x (for Python consumer)
+- Go 1.21 or higher (for running the consumer)
+- gogen-avro (for generating Go code from Avro schemas)
 - curl and jq (for setup script)
 
+### Installing Go Tools
+
+```bash
+# Install gogen-avro for Avro code generation
+go install github.com/actgardner/gogen-avro/v10/cmd/...@latest
+```
+
 ## Quick Start
+
+### Using Makefile (Recommended)
+
+```bash
+# Start everything and run consumer in one command
+make all
+
+# Or step by step:
+make up          # Start Docker services
+make setup       # Setup Debezium connector
+make consumer    # Run consumer
+
+# Test CDC
+make test-insert  # Insert test data
+make test-update  # Update test data
+make test-delete  # Delete test data
+
+# View help
+make help
+```
+
+### Manual Setup
 
 ### 1. Start the Infrastructure
 
@@ -93,23 +163,22 @@ Open http://localhost:8080 in your browser to view:
 - Kafka Connect connectors
 - Schema Registry schemas
 
-### 4. Run a Consumer
-
-#### Node.js Consumer
+### 4. Run the Consumer
 
 ```bash
 cd consumer
-npm install
-npm start
+
+# Generate Go code from Avro schemas
+./generate.sh
+
+# Install Go dependencies
+go mod download
+
+# Run the consumer
+go run main.go
 ```
 
-#### Python Consumer
-
-```bash
-cd consumer
-pip install -r requirements.txt
-python consumer.py
-```
+The consumer will connect to Kafka and start displaying CDC events in real-time.
 
 ### 5. Test CDC
 
@@ -202,8 +271,56 @@ Schemas are automatically registered to the Schema Registry when Debezium produc
 curl http://localhost:8081/subjects
 
 # Get schema for a specific topic
-curl http://localhost:8081/subjects/cdc.public.customers-value/versions/latest
+curl http://localhost:8081/subjects/cdc.public.customers-value/versions/latest | jq '.schema | fromjson'
 ```
+
+### Generating Go Code from Avro Schemas
+
+The consumer uses strongly-typed Go structs generated from Avro schemas for better type safety and performance.
+
+#### 1. Avro Schema Files
+
+Schemas are defined in `consumer/schemas/`:
+- `customer.avsc` - Customer table schema
+- `order.avsc` - Order table schema  
+- `order_item.avsc` - OrderItem table schema
+
+These schemas match the structure of CDC events from Debezium, including metadata fields (`__op`, `__db`, `__table`, `__ts_ms`).
+
+#### 2. Generate Go Structs
+
+```bash
+cd consumer
+./generate.sh
+```
+
+This generates type-safe Go code in the `consumer/generated/` directory using `gogen-avro`.
+
+#### 3. Fetch Schemas from Registry
+
+You can also extract schemas directly from the Schema Registry:
+
+```bash
+# Get customer schema
+curl -s http://localhost:8081/subjects/cdc.public.customers-value/versions/latest | \
+  jq -r '.schema' | jq '.' > consumer/schemas/customer_from_registry.avsc
+
+# Get order schema  
+curl -s http://localhost:8081/subjects/cdc.public.orders-value/versions/latest | \
+  jq -r '.schema' | jq '.' > consumer/schemas/order_from_registry.avsc
+
+# Get order_items schema
+curl -s http://localhost:8081/subjects/cdc.public.order_items-value/versions/latest | \
+  jq -r '.schema' | jq '.' > consumer/schemas/order_item_from_registry.avsc
+```
+
+#### 4. Benefits of Code Generation
+
+- **Type Safety**: Compile-time type checking
+- **Performance**: No reflection overhead
+- **IDE Support**: Autocomplete and refactoring
+- **Documentation**: Self-documenting struct fields
+- **Schema Evolution**: Easy to track schema changes
 
 ## Monitoring and Troubleshooting
 
@@ -254,10 +371,16 @@ cdc-poc/
 ├── debezium-connector.json     # Debezium connector configuration
 ├── setup-connector.sh          # Script to deploy connector
 ├── consumer/
-│   ├── consumer.js             # Node.js consumer
-│   ├── consumer.py             # Python consumer
-│   ├── package.json            # Node.js dependencies
-│   └── requirements.txt        # Python dependencies
+│   ├── main.go                 # Go consumer application (Watermill-based)
+│   ├── go.mod                  # Go module dependencies
+│   ├── generate.sh             # Script to generate Go code from Avro schemas
+│   ├── schemas/                # Avro schema definitions
+│   │   ├── customer.avsc
+│   │   ├── order.avsc
+│   │   └── order_item.avsc
+│   ├── generated/              # Generated Go code (created by generate.sh)
+│   └── README.md               # Consumer documentation
+├── test-queries.sql            # Sample SQL queries for testing
 └── README.md                   # This file
 ```
 
@@ -266,10 +389,12 @@ cdc-poc/
 1. **Logical Replication**: PostgreSQL configured with `wal_level=logical`
 2. **Avro Serialization**: Efficient binary format with schema evolution support
 3. **Schema Registry**: Centralized schema management
-4. **Event Transformation**: Extracting new record state with metadata
-5. **Initial Snapshot**: Capturing existing data on connector start
-6. **Real-time CDC**: Capturing INSERT, UPDATE, DELETE operations
-7. **Multiple Consumers**: Examples in both Node.js and Python
+4. **Code Generation**: Type-safe Go structs from Avro schemas
+5. **Watermill**: Production-ready message streaming library
+6. **Event Transformation**: Extracting new record state with metadata
+7. **Initial Snapshot**: Capturing existing data on connector start
+8. **Real-time CDC**: Capturing INSERT, UPDATE, DELETE operations
+9. **Type-safe Deserialization**: Using generated structs instead of generic maps
 
 ## Common Use Cases
 
@@ -320,6 +445,8 @@ Configure initial snapshot behavior:
 - [PostgreSQL Logical Replication](https://www.postgresql.org/docs/current/logical-replication.html)
 - [Apache Avro](https://avro.apache.org/)
 - [Confluent Schema Registry](https://docs.confluent.io/platform/current/schema-registry/)
+- [Watermill](https://watermill.io/)
+- [gogen-avro](https://github.com/actgardner/gogen-avro)
 
 ## License
 

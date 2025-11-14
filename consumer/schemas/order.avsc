@@ -1,0 +1,56 @@
+{
+  "namespace": "cdc.public.orders",
+  "type": "record",
+  "name": "Order",
+  "fields": [
+    {
+      "name": "id",
+      "type": "int"
+    },
+    {
+      "name": "customer_id",
+      "type": ["null", "int"],
+      "default": null
+    },
+    {
+      "name": "total_amount",
+      "type": "double"
+    },
+    {
+      "name": "status",
+      "type": "string"
+    },
+    {
+      "name": "created_at",
+      "type": ["null", "long"],
+      "default": null,
+      "logicalType": "timestamp-micros"
+    },
+    {
+      "name": "updated_at",
+      "type": ["null", "long"],
+      "default": null,
+      "logicalType": "timestamp-micros"
+    },
+    {
+      "name": "__op",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "__db",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "__table",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "__ts_ms",
+      "type": ["null", "long"],
+      "default": null
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "namespace": "cdc.public.order_items",
+  "type": "record",
+  "name": "OrderItem",
+  "fields": [
+    {
+      "name": "id",
+      "type": "int"
+    },
+    {
+      "name": "order_id",
+      "type": ["null", "int"],
+      "default": null
+    },
+    {
+      "name": "product_name",
+      "type": "string"
+    },
+    {
+      "name": "quantity",
+      "type": "int"
+    },
+    {
+      "name": "price",
+      "type": "double"
+    },
+    {
+      "name": "created_at",
+      "type": ["null", "long"],
+      "default": null,
+      "logicalType": "timestamp-micros"
+    },
+    {
+      "name": "__op",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "__db",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "__table",
+      "type": ["null", "string"],
+      "default": null
+    },
+    {
+      "name": "__ts_ms",
+      "type": ["null", "long"],
+      "default": null
+    }
+  ]
+}
