@@ -1,53 +1,181 @@
-# CDC POC with Debezium, PostgreSQL, Kafka, and Avro
+# CDC POC with Debezium, PostgreSQL, Kafka & Avro
 
-This is a complete Proof of Concept (POC) for implementing Change Data Capture (CDC) using:
-- **Debezium** - for capturing database changes
-- **PostgreSQL** - source database with logical replication
-- **Apache Kafka** - message broker for streaming events
-- **Avro** - serialization format for data
-- **Confluent Schema Registry** - for managing Avro schemas
-- **Watermill** - Go message routing library
-- **Type-safe Avro** - Generated Go structs from schemas
+Change Data Capture (CDC) implementation using Debezium, PostgreSQL, Kafka, and Avro with a Go consumer using Watermill.
 
-## 📚 Documentation
+## What This Does
 
-- **[SCHEMA_AUTOMATION.md](SCHEMA_AUTOMATION.md)** - ⭐ How schemas auto-sync when DB changes
-- **[AVRO_GUIDE.md](AVRO_GUIDE.md)** - Complete guide to Avro schema workflow
-- **[IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md)** - Technical implementation details
-- **[EXAMPLE_OUTPUT.md](EXAMPLE_OUTPUT.md)** - Sample consumer output for different events
-- **[consumer/README.md](consumer/README.md)** - Consumer-specific documentation
+Captures database changes in real-time:
+- **INSERT** → CREATE event
+- **UPDATE** → UPDATE event  
+- **DELETE** → DELETE event
 
-## 🚀 Quick Start (TL;DR)
+Events are serialized as Avro and consumed by a Go application.
 
-**Option 1: One-command setup**
+## Quick Start
+
 ```bash
-./setup-all.sh
-# Then run: cd consumer && go run main.go
+make up          # Start all services
+make setup       # Setup Debezium (wait 30s after 'up')
+make consumer    # Run consumer (auto-generates schemas)
+make test-insert # Test CDC in another terminal
 ```
 
-**Option 2: Using Makefile**
+## Components
+
+- **PostgreSQL** (port 5432) - Source database with logical replication
+- **Kafka** (port 29092) - Event streaming
+- **Zookeeper** (port 2181) - Kafka coordination
+- **Schema Registry** (port 8081) - Avro schema management
+- **Kafka Connect** (port 8083) - Debezium connector
+- **Kafka UI** (port 8080) - Web monitoring at http://localhost:8080
+
+## How to Test
+
 ```bash
-make up          # Start services
-make setup       # Setup connector (wait 30s after 'make up')
-make consumer    # Run consumer
+make test-insert   # Insert a customer
+make test-update   # Update a customer
+make test-delete   # Delete a customer
+make psql          # Connect to PostgreSQL for manual testing
 ```
 
-**Option 3: Test quickly**
+Watch the consumer terminal to see CDC events appear!
+
+## Example Output
+
+```
+================================================================================
+📨 Received CDC Event
+================================================================================
+Topic:     cdc.public.customers
+Partition: 0
+Offset:    12
+
+🔑 Key:
+{
+  "id": 4
+}
+
+📦 Value:
+Customer {
+  ID:         4
+  Name:       Alice
+  Email:      alice@test.com
+  Created At: 1699963200000000
+  Updated At: 1699963200000000
+}
+
+⚡ Operation: ➕ CREATE
+================================================================================
+```
+
+## Schema Auto-Generation
+
+When your database schema changes, the consumer automatically fetches updated schemas:
+
 ```bash
-# 1. Start all services
-make up
+# Terminal 1: Watch for schema changes (auto-regenerate)
+cd consumer && ./watch-schemas.sh
 
-# 2. Setup connector (wait 30 seconds first)
-make setup
+# Terminal 2: Change database schema
+docker exec -it cdc-postgres psql -U postgres -d cdc_demo
+ALTER TABLE customers ADD COLUMN phone VARCHAR(20);
+INSERT INTO customers (name, email, phone) VALUES ('Test', 'test@test.com', '555-1234');
 
-# 3. Run consumer
-make consumer
+# Terminal 1 automatically fetches new schema and regenerates Go code!
+```
 
-# 4. In another terminal, test CDC
+**How it works:**
+1. Database schema changes
+2. Debezium registers new Avro schema to Schema Registry
+3. `fetch-and-generate.sh` pulls latest schema
+4. `gogen-avro` generates type-safe Go structs
+5. Consumer now has access to new fields
+
+## Available Commands
+
+```bash
+# Infrastructure
+make up              # Start all services
+make down            # Stop all services
+make down-volumes    # Stop and remove data
+make logs            # View all logs
+
+# Setup & Run
+make setup           # Setup Debezium connector
+make consumer        # Run consumer
+make generate        # Fetch schemas & generate Go code
+make watch-schemas   # Auto-regenerate on schema changes
+
+# Testing
+make test-insert     # Insert test data
+make test-update     # Update test data
+make test-delete     # Delete test data
+make psql            # Connect to PostgreSQL
+
+# Monitoring
+make status          # Check service status
+make topics          # List Kafka topics
+make schemas         # List schemas in Registry
+make ui              # Open Kafka UI
+```
+
+## Project Structure
+
+```
+cdc-poc/
+├── docker-compose.yml              # All services
+├── debezium-connector.json         # CDC configuration
+├── init-db.sql                     # Sample database
+├── setup-connector.sh              # Deploy connector
+├── Makefile                        # Convenience commands
+└── consumer/
+    ├── main.go                     # Go consumer (Watermill + Avro)
+    ├── fetch-and-generate.sh       # Auto-fetch schemas from Registry
+    ├── watch-schemas.sh            # Monitor & auto-regenerate
+    ├── schemas/                    # Fetched .avsc files
+    └── generated/                  # Generated Go code
+```
+
+## Troubleshooting
+
+**Consumer fails to start:**
+```bash
+cd consumer
+./fetch-and-generate.sh  # Fetch schemas first
+go mod download
+go run main.go
+```
+
+**No schemas in Registry:**
+```bash
+# Ensure connector is running
+curl http://localhost:8083/connectors/postgres-connector/status
+
+# Trigger a change to create schemas
 make test-insert
+
+# Check schemas
+curl http://localhost:8081/subjects
 ```
 
-Watch the consumer terminal for CDC events!
+**Schema changes not detected:**
+```bash
+# Manually fetch latest schemas
+cd consumer && ./fetch-and-generate.sh
+```
+
+## Cleanup
+
+```bash
+make down           # Stop services
+make down-volumes   # Stop and remove all data
+```
+
+## References
+
+- [Debezium](https://debezium.io/) - CDC platform
+- [Watermill](https://watermill.io/) - Go event streaming
+- [gogen-avro](https://github.com/actgardner/gogen-avro) - Avro code generation
 
 ## Architecture
 
