@@ -1,0 +1,20 @@
+{
+  "name": "cdc-consumer",
+  "version": "1.0.0",
+  "description": "CDC Consumer for Debezium events with Avro support",
+  "main": "consumer.js",
+  "scripts": {
+    "start": "node consumer.js",
+    "dev": "nodemon consumer.js"
+  },
+  "keywords": ["cdc", "debezium", "kafka", "avro"],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "kafkajs": "^2.2.4",
+    "@kafkajs/confluent-schema-registry": "^3.3.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  }
+}
