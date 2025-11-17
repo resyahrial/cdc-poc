@@ -22,6 +22,7 @@
     "transforms.unwrap.drop.tombstones": "false",
     "transforms.unwrap.delete.handling.mode": "rewrite",
     "transforms.unwrap.add.fields": "op,db,table,ts_ms",
+    "transforms.unwrap.add.headers": "op",
     "slot.name": "debezium_slot",
     "publication.name": "dbz_publication",
     "snapshot.mode": "initial",

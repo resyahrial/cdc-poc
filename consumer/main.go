@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Shopify/sarama"
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-kafka/v2/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -82,22 +83,39 @@ func (h *MessageHandler) deserializeAvro(data []byte) (interface{}, error) {
 	return native, nil
 }
 
+// AvroUnmarshaler implements Watermill's Unmarshaler interface
+type AvroUnmarshaler struct{}
+
+func (u AvroUnmarshaler) Unmarshal(kafkaMsg *sarama.ConsumerMessage) (*message.Message, error) {
+	msg := message.NewMessage(watermill.NewUUID(), kafkaMsg.Value)
+
+	// Store metadata
+	msg.Metadata.Set("topic", kafkaMsg.Topic)
+	msg.Metadata.Set("partition", fmt.Sprintf("%d", kafkaMsg.Partition))
+	msg.Metadata.Set("offset", fmt.Sprintf("%d", kafkaMsg.Offset))
+
+	// Store the raw key bytes in the message context
+	if len(kafkaMsg.Key) > 0 {
+		msg.Context().Value("raw_key")
+		msg.SetContext(context.WithValue(msg.Context(), "raw_key", kafkaMsg.Key))
+	}
+
+	return msg, nil
+}
+
 func (h *MessageHandler) HandleMessage(msg *message.Message) error {
 	topic := msg.Metadata.Get("topic")
 	partition := msg.Metadata.Get("partition")
 	offset := msg.Metadata.Get("offset")
 
-	// Deserialize key
+	// Deserialize key from context
 	var key interface{}
-	if len(msg.Metadata.Get("key")) > 0 {
-		keyBytes := []byte(msg.Metadata.Get("key"))
-		if len(keyBytes) > 0 {
-			k, err := h.deserializeAvro(keyBytes)
-			if err != nil {
-				log.Printf("⚠️  Failed to deserialize key: %v", err)
-			} else {
-				key = k
-			}
+	if rawKey, ok := msg.Context().Value("raw_key").([]byte); ok && len(rawKey) > 5 {
+		k, err := h.deserializeAvro(rawKey)
+		if err != nil {
+			log.Printf("⚠️  Failed to deserialize key: %v", err)
+		} else {
+			key = k
 		}
 	}
 
@@ -260,6 +278,7 @@ func main() {
 		kafka.SubscriberConfig{
 			Brokers:       []string{kafkaBroker},
 			ConsumerGroup: consumerGroup,
+			Unmarshaler:   AvroUnmarshaler{},
 		},
 		logger,
 	)

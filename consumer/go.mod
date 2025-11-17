@@ -3,6 +3,7 @@ module cdc-consumer
 go 1.21
 
 require (
+	github.com/Shopify/sarama v1.32.0
 	github.com/ThreeDotsLabs/watermill v1.3.5
 	github.com/ThreeDotsLabs/watermill-kafka/v2 v2.2.2
 	github.com/actgardner/gogen-avro/v10 v10.2.1
@@ -11,7 +12,6 @@ require (
 )
 
 require (
-	github.com/Shopify/sarama v1.32.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/eapache/go-resiliency v1.2.0 // indirect
 	github.com/eapache/go-xerial-snappy v0.0.0-20180814174437-776d5712da21 // indirect

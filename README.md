@@ -22,7 +22,7 @@ make test-insert # Test CDC in another terminal
 
 ## Components
 
-- **PostgreSQL** (port 5432) - Source database with logical replication
+- **PostgreSQL** (port 54320) - Source database with logical replication
 - **Kafka** (port 29092) - Event streaming
 - **Zookeeper** (port 2181) - Kafka coordination
 - **Schema Registry** (port 8081) - Avro schema management
@@ -170,6 +170,21 @@ cd consumer && ./fetch-and-generate.sh
 make down           # Stop services
 make down-volumes   # Stop and remove all data
 ```
+
+## Message Keys and Idempotency
+
+Each CDC message includes a **key** containing the primary key of the database record. This ensures:
+
+1. **Idempotency**: The same record change always has the same key
+2. **Ordering**: Changes to the same record go to the same Kafka partition (ordered)
+3. **Deduplication**: Consumers can use the key to detect/skip duplicate messages
+4. **Compaction**: Kafka topic compaction keeps only the latest state per key
+
+**Example:**
+- Key: `{"id": 123}` 
+- Value: Full record with all fields
+
+If you insert, update, or delete customer ID=123, all events will have the same key `{"id": 123}`, ensuring they're processed in order on the same partition.
 
 ## References
 
