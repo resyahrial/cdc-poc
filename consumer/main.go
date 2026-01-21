@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -15,7 +18,6 @@ import (
 	"github.com/ThreeDotsLabs/watermill-kafka/v2/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/linkedin/goavro/v2"
-	"github.com/riferrei/srclient"
 )
 
 const (
@@ -30,51 +32,68 @@ var topics = []string{
 	"cdc.public.order_items",
 }
 
-type MessageHandler struct {
-	schemaRegistry *srclient.SchemaRegistryClient
-	codecs         map[int]*goavro.Codec
-}
+// Schema cache to avoid repeated fetches
+var schemaCache = make(map[int]*goavro.Codec)
 
-func NewMessageHandler() *MessageHandler {
-	return &MessageHandler{
-		schemaRegistry: srclient.CreateSchemaRegistryClient(schemaRegistryURL),
-		codecs:         make(map[int]*goavro.Codec),
-	}
-}
+type MessageHandler struct{}
 
-func (h *MessageHandler) getCodec(schemaID int) (*goavro.Codec, error) {
-	if codec, ok := h.codecs[schemaID]; ok {
+func getSchemaByID(schemaID int) (*goavro.Codec, error) {
+	// Check cache first
+	if codec, ok := schemaCache[schemaID]; ok {
 		return codec, nil
 	}
 
-	schema, err := h.schemaRegistry.GetSchema(schemaID)
+	// Fetch from Schema Registry
+	url := fmt.Sprintf("%s/schemas/ids/%d", schemaRegistryURL, schemaID)
+	resp, err := http.Get(url)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get schema: %w", err)
+		return nil, fmt.Errorf("failed to fetch schema: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("schema registry returned %d: %s", resp.StatusCode, string(body))
 	}
 
-	codec, err := goavro.NewCodec(schema.Schema())
+	var result struct {
+		Schema string `json:"schema"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode schema response: %w", err)
+	}
+
+	// Create codec
+	codec, err := goavro.NewCodec(result.Schema)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create codec: %w", err)
 	}
 
-	h.codecs[schemaID] = codec
+	// Cache it
+	schemaCache[schemaID] = codec
 	return codec, nil
 }
 
-func (h *MessageHandler) deserializeAvro(data []byte) (interface{}, error) {
+func deserializeAvro(data []byte) (interface{}, error) {
 	if len(data) < 5 {
 		return nil, fmt.Errorf("message too short")
 	}
 
-	// Skip magic byte (first byte)
-	schemaID := int(data[1])<<24 | int(data[2])<<16 | int(data[3])<<8 | int(data[4])
+	// First byte is magic byte (should be 0)
+	if data[0] != 0 {
+		return nil, fmt.Errorf("invalid magic byte: %d", data[0])
+	}
 
-	codec, err := h.getCodec(schemaID)
+	// Next 4 bytes are schema ID (big endian)
+	schemaID := int(binary.BigEndian.Uint32(data[1:5]))
+
+	// Get codec for this schema
+	codec, err := getSchemaByID(schemaID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Deserialize the actual data (skip first 5 bytes: magic byte + schema ID)
+	// Deserialize the data (skip first 5 bytes)
 	native, _, err := codec.NativeFromBinary(data[5:])
 	if err != nil {
 		return nil, fmt.Errorf("failed to deserialize: %w", err)
@@ -96,14 +115,13 @@ func (u AvroUnmarshaler) Unmarshal(kafkaMsg *sarama.ConsumerMessage) (*message.M
 
 	// Store the raw key bytes in the message context
 	if len(kafkaMsg.Key) > 0 {
-		msg.Context().Value("raw_key")
 		msg.SetContext(context.WithValue(msg.Context(), "raw_key", kafkaMsg.Key))
 	}
 
 	return msg, nil
 }
 
-func (h *MessageHandler) HandleMessage(msg *message.Message) error {
+func handleMessage(msg *message.Message) error {
 	topic := msg.Metadata.Get("topic")
 	partition := msg.Metadata.Get("partition")
 	offset := msg.Metadata.Get("offset")
@@ -111,7 +129,7 @@ func (h *MessageHandler) HandleMessage(msg *message.Message) error {
 	// Deserialize key from context
 	var key interface{}
 	if rawKey, ok := msg.Context().Value("raw_key").([]byte); ok && len(rawKey) > 5 {
-		k, err := h.deserializeAvro(rawKey)
+		k, err := deserializeAvro(rawKey)
 		if err != nil {
 			log.Printf("⚠️  Failed to deserialize key: %v", err)
 		} else {
@@ -122,7 +140,7 @@ func (h *MessageHandler) HandleMessage(msg *message.Message) error {
 	// Deserialize value
 	var value interface{}
 	if len(msg.Payload) > 0 {
-		v, err := h.deserializeAvro(msg.Payload)
+		v, err := deserializeAvro(msg.Payload)
 		if err != nil {
 			log.Printf("❌ Failed to deserialize value: %v", err)
 			return nil
@@ -146,26 +164,15 @@ func (h *MessageHandler) HandleMessage(msg *message.Message) error {
 
 	if value != nil {
 		fmt.Println("\n📦 Value:")
+		printJSON(value)
 
-		// Display the value based on topic
+		// Extract operation if present
 		if valueMap, ok := value.(map[string]interface{}); ok {
-			switch topic {
-			case "cdc.public.customers":
-				printCustomer(valueMap)
-			case "cdc.public.orders":
-				printOrder(valueMap)
-			case "cdc.public.order_items":
-				printOrderItem(valueMap)
-			default:
-				printJSON(value)
+			if op, ok := valueMap["__op"].(map[string]interface{}); ok {
+				if opStr, ok := op["string"].(string); ok {
+					printOperation(opStr)
+				}
 			}
-
-			// Extract operation type if available
-			if op, exists := valueMap["__op"]; exists {
-				printOperation(op)
-			}
-		} else {
-			printJSON(value)
 		}
 	}
 
@@ -173,74 +180,7 @@ func (h *MessageHandler) HandleMessage(msg *message.Message) error {
 	return nil
 }
 
-func printCustomer(data map[string]interface{}) {
-	fmt.Printf("Customer {\n")
-	if id, ok := data["id"]; ok {
-		fmt.Printf("  ID:         %v\n", id)
-	}
-	if name, ok := data["name"]; ok {
-		fmt.Printf("  Name:       %v\n", name)
-	}
-	if email, ok := data["email"]; ok {
-		fmt.Printf("  Email:      %v\n", email)
-	}
-	if createdAt, ok := data["created_at"]; ok {
-		fmt.Printf("  Created At: %v\n", createdAt)
-	}
-	if updatedAt, ok := data["updated_at"]; ok {
-		fmt.Printf("  Updated At: %v\n", updatedAt)
-	}
-	fmt.Printf("}\n")
-}
-
-func printOrder(data map[string]interface{}) {
-	fmt.Printf("Order {\n")
-	if id, ok := data["id"]; ok {
-		fmt.Printf("  ID:           %v\n", id)
-	}
-	if customerId, ok := data["customer_id"]; ok {
-		fmt.Printf("  Customer ID:  %v\n", customerId)
-	}
-	if totalAmount, ok := data["total_amount"]; ok {
-		fmt.Printf("  Total Amount: %.2f\n", totalAmount)
-	}
-	if status, ok := data["status"]; ok {
-		fmt.Printf("  Status:       %v\n", status)
-	}
-	if createdAt, ok := data["created_at"]; ok {
-		fmt.Printf("  Created At:   %v\n", createdAt)
-	}
-	if updatedAt, ok := data["updated_at"]; ok {
-		fmt.Printf("  Updated At:   %v\n", updatedAt)
-	}
-	fmt.Printf("}\n")
-}
-
-func printOrderItem(data map[string]interface{}) {
-	fmt.Printf("OrderItem {\n")
-	if id, ok := data["id"]; ok {
-		fmt.Printf("  ID:           %v\n", id)
-	}
-	if orderId, ok := data["order_id"]; ok {
-		fmt.Printf("  Order ID:     %v\n", orderId)
-	}
-	if productName, ok := data["product_name"]; ok {
-		fmt.Printf("  Product Name: %v\n", productName)
-	}
-	if quantity, ok := data["quantity"]; ok {
-		fmt.Printf("  Quantity:     %v\n", quantity)
-	}
-	if price, ok := data["price"]; ok {
-		fmt.Printf("  Price:        %.2f\n", price)
-	}
-	if createdAt, ok := data["created_at"]; ok {
-		fmt.Printf("  Created At:   %v\n", createdAt)
-	}
-	fmt.Printf("}\n")
-}
-
-func printOperation(op interface{}) {
-	opStr := fmt.Sprintf("%v", op)
+func printOperation(opStr string) {
 	opMap := map[string]string{
 		"c": "➕ CREATE",
 		"u": "✏️  UPDATE",
@@ -269,8 +209,7 @@ func main() {
 
 	fmt.Println("🚀 Starting CDC Consumer (Go with Watermill)...")
 	fmt.Printf("📡 Kafka Broker: %s\n", kafkaBroker)
-	fmt.Printf("📋 Schema Registry: %s\n", schemaRegistryURL)
-	fmt.Printf("👥 Consumer Group: %s\n", consumerGroup)
+	fmt.Printf(" Consumer Group: %s\n", consumerGroup)
 	fmt.Printf("📌 Topics: %s\n\n", strings.Join(topics, ", "))
 
 	// Create Kafka subscriber
@@ -286,9 +225,6 @@ func main() {
 		log.Fatalf("❌ Failed to create subscriber: %v", err)
 	}
 
-	// Create message handler
-	handler := NewMessageHandler()
-
 	// Create router
 	router, err := message.NewRouter(message.RouterConfig{}, logger)
 	if err != nil {
@@ -301,7 +237,7 @@ func main() {
 			fmt.Sprintf("handler_%s", topic),
 			topic,
 			subscriber,
-			handler.HandleMessage,
+			handleMessage,
 		)
 	}
 
