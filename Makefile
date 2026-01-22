@@ -80,6 +80,11 @@ test-delete: ## Test by deleting a customer
 	docker exec -it cdc-postgres psql -U postgres -d cdc_demo -c \
 		"DELETE FROM customers WHERE id = 3;"
 
+migrate: ## Run migration to add new fields
+	@echo "🔄 Running migration..."
+	docker exec -i cdc-postgres psql -U postgres -d cdc_demo < migration-add-fields.sql
+	@echo "✅ Migration completed. Check schema registry for updates."
+
 psql: ## Connect to PostgreSQL
 	docker exec -it cdc-postgres psql -U postgres -d cdc_demo
 
