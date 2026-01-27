@@ -28,10 +28,6 @@ watch-schemas: ## Watch Schema Registry and auto-regenerate on changes
 	cd consumer && ./watch-schemas.sh
 
 consumer: ## Run the consumer (will fetch schemas if needed)
-	@if [ ! -d "consumer/generated" ] || [ -z "$$(ls -A consumer/generated 2>/dev/null)" ]; then \
-		echo "📦 Generated code not found. Fetching schemas..."; \
-		cd consumer && ./fetch-and-generate.sh; \
-	fi
 	cd consumer && go run main.go
 
 build-consumer: generate ## Build the consumer binary

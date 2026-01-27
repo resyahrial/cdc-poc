@@ -1,0 +1,11 @@
+FROM quay.io/debezium/connect:2.5
+
+USER root
+
+# Install Apicurio Registry Avro Converter
+RUN cd /tmp && \
+    curl -L -o apicurio-converter.zip https://repo1.maven.org/maven2/io/apicurio/apicurio-registry-distro-connect-converter/2.5.8.Final/apicurio-registry-distro-connect-converter-2.5.8.Final.zip && \
+    unzip apicurio-converter.zip -d /kafka/connect/apicurio && \
+    rm apicurio-converter.zip
+
+USER 1001
