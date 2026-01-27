@@ -14,9 +14,6 @@ import (
 	"syscall"
 
 	"github.com/Shopify/sarama"
-	"github.com/ThreeDotsLabs/watermill"
-	"github.com/ThreeDotsLabs/watermill-kafka/v2/pkg/kafka"
-	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/linkedin/goavro/v2"
 )
 
@@ -33,18 +30,49 @@ var topics = []string{
 }
 
 // Schema cache to avoid repeated fetches
-var schemaCache = make(map[int]*goavro.Codec)
+var schemaCache = make(map[string]*goavro.Codec)
 
-type MessageHandler struct{}
+// Consumer represents a Sarama consumer group consumer
+type Consumer struct {
+	ready chan bool
+}
 
-func getSchemaByID(schemaID int) (*goavro.Codec, error) {
+// Setup is run at the beginning of a new session, before ConsumeClaim
+func (consumer *Consumer) Setup(sarama.ConsumerGroupSession) error {
+	close(consumer.ready)
+	return nil
+}
+
+// Cleanup is run at the end of a session, once all ConsumeClaim goroutines have exited
+func (consumer *Consumer) Cleanup(sarama.ConsumerGroupSession) error {
+	return nil
+}
+
+// ConsumeClaim must start a consumer loop of ConsumerGroupClaim's Messages()
+func (consumer *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	for {
+		select {
+		case message := <-claim.Messages():
+			if message == nil {
+				return nil
+			}
+			handleMessage(message)
+			session.MarkMessage(message, "")
+
+		case <-session.Context().Done():
+			return nil
+		}
+	}
+}
+
+func getSchemaByGlobalID(globalID string) (*goavro.Codec, error) {
 	// Check cache first
-	if codec, ok := schemaCache[schemaID]; ok {
+	if codec, ok := schemaCache[globalID]; ok {
 		return codec, nil
 	}
 
-	// Fetch from Schema Registry
-	url := fmt.Sprintf("%s/schemas/ids/%d", schemaRegistryURL, schemaID)
+	// Fetch from Apicurio Registry using global ID
+	url := fmt.Sprintf("%s/apis/registry/v2/ids/globalIds/%s", schemaRegistryURL, globalID)
 	resp, err := http.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch schema: %w", err)
@@ -56,128 +84,113 @@ func getSchemaByID(schemaID int) (*goavro.Codec, error) {
 		return nil, fmt.Errorf("schema registry returned %d: %s", resp.StatusCode, string(body))
 	}
 
-	var result struct {
-		Schema string `json:"schema"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("failed to decode schema response: %w", err)
+	// Apicurio returns the schema directly as a string
+	schemaBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read schema response: %w", err)
 	}
 
 	// Create codec
-	codec, err := goavro.NewCodec(result.Schema)
+	codec, err := goavro.NewCodec(string(schemaBytes))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create codec: %w", err)
 	}
 
 	// Cache it
-	schemaCache[schemaID] = codec
+	schemaCache[globalID] = codec
 	return codec, nil
 }
 
-func deserializeAvro(data []byte) (interface{}, error) {
-	if len(data) < 5 {
-		return nil, fmt.Errorf("message too short")
+func deserializeAvroWithGlobalID(data []byte, globalID string) (interface{}, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty data")
 	}
 
-	// First byte is magic byte (should be 0)
-	if data[0] != 0 {
-		return nil, fmt.Errorf("invalid magic byte: %d", data[0])
-	}
-
-	// Next 4 bytes are schema ID (big endian)
-	schemaID := int(binary.BigEndian.Uint32(data[1:5]))
-
-	// Get codec for this schema
-	codec, err := getSchemaByID(schemaID)
+	// Get codec for this schema using the global ID from headers
+	codec, err := getSchemaByGlobalID(globalID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Deserialize the data (skip first 5 bytes)
-	native, _, err := codec.NativeFromBinary(data[5:])
-	if err != nil {
-		return nil, fmt.Errorf("failed to deserialize: %w", err)
+	// Try deserializing directly - Apicurio headers contain the schema ID,
+	// so the data might just be pure Avro without any prefix
+	native, _, err := codec.NativeFromBinary(data)
+	if err == nil {
+		return native, nil
 	}
 
-	return native, nil
+	// If that fails, try skipping a varint prefix
+	contentID, bytesRead := binary.Uvarint(data)
+	if bytesRead > 0 {
+		log.Printf("  Content ID from message: %d, Global ID from header: %s, trying with varint skip...", contentID, globalID)
+		native, _, err2 := codec.NativeFromBinary(data[bytesRead:])
+		if err2 == nil {
+			return native, nil
+		}
+		return nil, fmt.Errorf("failed after skipping varint: %w", err2)
+	}
+
+	return nil, fmt.Errorf("failed to deserialize: %w", err)
 }
 
-// AvroUnmarshaler implements Watermill's Unmarshaler interface
-type AvroUnmarshaler struct{}
-
-func (u AvroUnmarshaler) Unmarshal(kafkaMsg *sarama.ConsumerMessage) (*message.Message, error) {
-	msg := message.NewMessage(watermill.NewUUID(), kafkaMsg.Value)
-
-	// Store metadata
-	msg.Metadata.Set("topic", kafkaMsg.Topic)
-	msg.Metadata.Set("partition", fmt.Sprintf("%d", kafkaMsg.Partition))
-	msg.Metadata.Set("offset", fmt.Sprintf("%d", kafkaMsg.Offset))
-
-	// Store the raw key bytes in the message context
-	if len(kafkaMsg.Key) > 0 {
-		msg.SetContext(context.WithValue(msg.Context(), "raw_key", kafkaMsg.Key))
-	}
-
-	return msg, nil
-}
-
-func handleMessage(msg *message.Message) error {
-	topic := msg.Metadata.Get("topic")
-	partition := msg.Metadata.Get("partition")
-	offset := msg.Metadata.Get("offset")
-
-	// Deserialize key from context
-	var key interface{}
-	if rawKey, ok := msg.Context().Value("raw_key").([]byte); ok && len(rawKey) > 5 {
-		k, err := deserializeAvro(rawKey)
-		if err != nil {
-			log.Printf("⚠️  Failed to deserialize key: %v", err)
-		} else {
-			key = k
-		}
-	}
-
-	// Deserialize value
-	var value interface{}
-	if len(msg.Payload) > 0 {
-		v, err := deserializeAvro(msg.Payload)
-		if err != nil {
-			log.Printf("❌ Failed to deserialize value: %v", err)
-			return nil
-		}
-		value = v
-	}
-
+func handleMessage(msg *sarama.ConsumerMessage) {
 	// Print message details
 	fmt.Println(strings.Repeat("=", 80))
 	fmt.Println("📨 Received CDC Event")
 	fmt.Println(strings.Repeat("=", 80))
-	fmt.Printf("Topic:     %s\n", topic)
-	fmt.Printf("Partition: %s\n", partition)
-	fmt.Printf("Offset:    %s\n", offset)
-	fmt.Printf("UUID:      %s\n", msg.UUID)
+	fmt.Printf("Topic:     %s\n", msg.Topic)
+	fmt.Printf("Partition: %d\n", msg.Partition)
+	fmt.Printf("Offset:    %d\n", msg.Offset)
+	fmt.Printf("Timestamp: %s\n", msg.Timestamp.Format("2006-01-02 15:04:05"))
 
-	if key != nil {
-		fmt.Println("\n🔑 Key:")
-		printJSON(key)
+	// Extract global IDs from headers
+	var keyGlobalID, valueGlobalID int64
+	var operation string
+	keyGlobalIDSet := false
+	valueGlobalIDSet := false
+
+	for _, header := range msg.Headers {
+		key := string(header.Key)
+
+		if key == "apicurio.key.globalId" && len(header.Value) == 8 {
+			keyGlobalID = int64(binary.BigEndian.Uint64(header.Value))
+			keyGlobalIDSet = true
+		} else if key == "apicurio.value.globalId" && len(header.Value) == 8 {
+			valueGlobalID = int64(binary.BigEndian.Uint64(header.Value))
+			valueGlobalIDSet = true
+		} else if key == "__op" {
+			operation = string(header.Value)
+		}
 	}
 
-	if value != nil {
-		fmt.Println("\n📦 Value:")
-		printJSON(value)
+	// Deserialize key if available
+	if len(msg.Key) > 0 && keyGlobalIDSet {
+		key, err := deserializeAvroWithGlobalID(msg.Key, fmt.Sprintf("%d", keyGlobalID))
+		if err != nil {
+			log.Printf("⚠️  Failed to deserialize key: %v", err)
+		} else {
+			fmt.Println("\n🔑 Key:")
+			printJSON(key)
+		}
+	}
 
-		// Extract operation if present
-		if valueMap, ok := value.(map[string]interface{}); ok {
-			if op, ok := valueMap["__op"].(map[string]interface{}); ok {
-				if opStr, ok := op["string"].(string); ok {
-					printOperation(opStr)
-				}
+	// Deserialize value if available
+	if len(msg.Value) > 0 && valueGlobalIDSet {
+		value, err := deserializeAvroWithGlobalID(msg.Value, fmt.Sprintf("%d", valueGlobalID))
+		if err != nil {
+			log.Printf("❌ Failed to deserialize value: %v", err)
+		} else {
+			fmt.Println("\n📦 Value:")
+			printJSON(value)
+
+			// Extract and display operation
+			if operation != "" {
+				printOperation(operation)
 			}
 		}
 	}
 
 	fmt.Println(strings.Repeat("=", 80) + "\n")
-	return nil
 }
 
 func printOperation(opStr string) {
@@ -205,62 +218,56 @@ func printJSON(data interface{}) {
 }
 
 func main() {
-	logger := watermill.NewStdLogger(false, false)
-
-	fmt.Println("🚀 Starting CDC Consumer (Go with Watermill)...")
+	fmt.Println("🚀 Starting CDC Consumer (Sarama + Apicurio)...")
 	fmt.Printf("📡 Kafka Broker: %s\n", kafkaBroker)
-	fmt.Printf(" Consumer Group: %s\n", consumerGroup)
+	fmt.Printf("🔐 Schema Registry: %s\n", schemaRegistryURL)
+	fmt.Printf("👥 Consumer Group: %s\n", consumerGroup)
 	fmt.Printf("📌 Topics: %s\n\n", strings.Join(topics, ", "))
 
-	// Create Kafka subscriber
-	subscriber, err := kafka.NewSubscriber(
-		kafka.SubscriberConfig{
-			Brokers:       []string{kafkaBroker},
-			ConsumerGroup: consumerGroup,
-			Unmarshaler:   AvroUnmarshaler{},
-		},
-		logger,
-	)
+	// Sarama configuration
+	config := sarama.NewConfig()
+	config.Version = sarama.V2_8_0_0
+	config.Consumer.Group.Rebalance.Strategy = sarama.BalanceStrategyRoundRobin
+	config.Consumer.Offsets.Initial = sarama.OffsetOldest
+
+	// Create consumer group
+	consumerGroup, err := sarama.NewConsumerGroup([]string{kafkaBroker}, consumerGroup, config)
 	if err != nil {
-		log.Fatalf("❌ Failed to create subscriber: %v", err)
+		log.Fatalf("❌ Error creating consumer group: %v", err)
+	}
+	defer consumerGroup.Close()
+
+	// Create consumer
+	consumer := &Consumer{
+		ready: make(chan bool),
 	}
 
-	// Create router
-	router, err := message.NewRouter(message.RouterConfig{}, logger)
-	if err != nil {
-		log.Fatalf("❌ Failed to create router: %v", err)
-	}
+	// Setup signal handling
+	ctx, cancel := context.WithCancel(context.Background())
+	sigterm := make(chan os.Signal, 1)
+	signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
 
-	// Add handlers for each topic
-	for _, topic := range topics {
-		router.AddNoPublisherHandler(
-			fmt.Sprintf("handler_%s", topic),
-			topic,
-			subscriber,
-			handleMessage,
-		)
-	}
-
-	// Setup graceful shutdown
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-
-	fmt.Printf("✅ Subscribed to topics: %s\n\n", strings.Join(topics, ", "))
-
-	// Start the router
+	// Start consuming
 	go func() {
-		if err := router.Run(ctx); err != nil {
-			log.Printf("❌ Router error: %v", err)
+		for {
+			if err := consumerGroup.Consume(ctx, topics, consumer); err != nil {
+				log.Printf("❌ Error from consumer: %v", err)
+			}
+			// check if context was cancelled, signaling that the consumer should stop
+			if ctx.Err() != nil {
+				return
+			}
+			consumer.ready = make(chan bool)
 		}
 	}()
 
-	// Wait for interrupt signal
-	<-ctx.Done()
-	fmt.Println("\n👋 Shutting down consumer...")
+	<-consumer.ready
+	fmt.Println("✅ Consumer is ready and listening for messages...")
 
-	if err := router.Close(); err != nil {
-		log.Printf("❌ Error closing router: %v", err)
-	}
+	// Wait for interrupt signal
+	<-sigterm
+	fmt.Println("\n👋 Shutting down consumer...")
+	cancel()
 
 	fmt.Println("✅ Consumer closed")
 }
