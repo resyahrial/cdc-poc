@@ -1,6 +1,6 @@
-# CDC POC with Debezium, PostgreSQL, Kafka & Avro
+# CDC POC with Debezium, PostgreSQL, Strimzi Kafka & Apicurio Registry
 
-Change Data Capture (CDC) implementation using Debezium, PostgreSQL, Kafka, and Avro with a Go consumer using Watermill.
+Change Data Capture (CDC) implementation using Debezium, PostgreSQL, Strimzi Kafka, and Apicurio Registry with a Go consumer.
 
 ## What This Does
 
@@ -11,23 +11,45 @@ Captures database changes in real-time:
 
 Events are serialized as Avro and consumed by a Go application.
 
+## Architecture
+
+```
+PostgreSQL (with logical replication)
+    ↓
+Debezium Connector (Kafka Connect)
+    ↓
+Strimzi Kafka Topics (with Avro serialization)
+    ↓
+Apicurio Registry (Avro schemas)
+    ↓
+Consumer Applications (Go with Sarama)
+```
+
 ## Quick Start
 
 ```bash
 make up          # Start all services
 make setup       # Setup Debezium (wait 30s after 'up')
-make consumer    # Run consumer (auto-generates schemas)
+make consumer    # Run consumer
 make test-insert # Test CDC in another terminal
 ```
 
 ## Components
 
 - **PostgreSQL** (port 54320) - Source database with logical replication
-- **Kafka** (port 29092) - Event streaming
+- **Strimzi Kafka** (port 29092) - Event streaming (Apache Kafka distribution)
 - **Zookeeper** (port 2181) - Kafka coordination
-- **Schema Registry** (port 8081) - Avro schema management
-- **Kafka Connect** (port 8083) - Debezium connector
+- **Apicurio Registry** (port 8081) - Avro schema management
+- **Kafka Connect** (port 8083) - Debezium connector with Apicurio support
 - **Kafka UI** (port 8080) - Web monitoring at http://localhost:8080
+
+## Key Technologies
+
+- **Strimzi**: Production-ready Kafka distribution for Kubernetes and Docker
+- **Apicurio Registry**: Open-source schema registry with full Avro support
+- **Debezium**: Enterprise-grade CDC platform
+- **Sarama**: Pure Go Kafka client library
+- **goavro**: Avro serialization/deserialization for Go
 
 ## How to Test
 
@@ -48,48 +70,69 @@ Watch the consumer terminal to see CDC events appear!
 ================================================================================
 Topic:     cdc.public.customers
 Partition: 0
-Offset:    12
+Offset:    16
+Timestamp: 2026-01-27 16:15:24
 
 🔑 Key:
 {
-  "id": 4
+  "id": 18
 }
 
 📦 Value:
-Customer {
-  ID:         4
-  Name:       Alice
-  Email:      alice@test.com
-  Created At: 1699963200000000
-  Updated At: 1699963200000000
+{
+  "__db": {
+    "string": "cdc_demo"
+  },
+  "__deleted": {
+    "string": "false"
+  },
+  "__op": {
+    "string": "c"
+  },
+  "__table": {
+    "string": "customers"
+  },
+  "__ts_ms": {
+    "long": 1769505324168
+  },
+  "created_at": {
+    "long.timestamp-millis": "2026-01-27T09:15:24.093Z"
+  },
+  "email": "direct1769505323@example.com",
+  "id": 18,
+  "name": "Direct Avro",
+  "updated_at": {
+    "long.timestamp-millis": "2026-01-27T09:15:24.093Z"
+  }
 }
 
 ⚡ Operation: ➕ CREATE
 ================================================================================
 ```
 
-## Schema Auto-Generation
+## How Apicurio Registry Works
 
-When your database schema changes, the consumer automatically fetches updated schemas:
+Unlike Confluent Schema Registry which embeds schema IDs in message payloads, **Apicurio Registry stores schema IDs in Kafka message headers**:
 
-```bash
-# Terminal 1: Watch for schema changes (auto-regenerate)
-cd consumer && ./watch-schemas.sh
+- **Header**: `apicurio.key.globalId` (8-byte big-endian integer)
+- **Header**: `apicurio.value.globalId` (8-byte big-endian integer)
+- **Payload**: Pure Avro binary data (no schema ID prefix)
 
-# Terminal 2: Change database schema
-docker exec -it cdc-postgres psql -U postgres -d cdc_demo
-ALTER TABLE customers ADD COLUMN phone VARCHAR(20);
-INSERT INTO customers (name, email, phone) VALUES ('Test', 'test@test.com', '555-1234');
+The consumer extracts the global ID from headers and fetches the schema from Apicurio Registry on-demand, with caching for performance.
 
-# Terminal 1 automatically fetches new schema and regenerates Go code!
-```
+## Consumer Implementation
 
-**How it works:**
-1. Database schema changes
-2. Debezium registers new Avro schema to Schema Registry
-3. `fetch-and-generate.sh` pulls latest schema
-4. `gogen-avro` generates type-safe Go structs
-5. Consumer now has access to new fields
+The Go consumer is built from scratch using:
+- **Sarama**: Low-level Kafka client (no heavy frameworks)
+- **goavro/v2**: Avro deserialization library
+- **Direct HTTP**: Schema fetching from Apicurio Registry
+
+Key features:
+1. Reads schema IDs from Kafka message headers
+2. Fetches schemas from Apicurio Registry API (`/apis/registry/v2/ids/globalIds/{id}`)
+3. Caches schemas in memory for performance
+4. Deserializes pure Avro binary data
+5. Displays CDC events with operation types (CREATE/UPDATE/DELETE)
 
 ## Available Commands
 
@@ -103,8 +146,6 @@ make logs            # View all logs
 # Setup & Run
 make setup           # Setup Debezium connector
 make consumer        # Run consumer
-make generate        # Fetch schemas & generate Go code
-make watch-schemas   # Auto-regenerate on schema changes
 
 # Testing
 make test-insert     # Insert test data
@@ -115,7 +156,7 @@ make psql            # Connect to PostgreSQL
 # Monitoring
 make status          # Check service status
 make topics          # List Kafka topics
-make schemas         # List schemas in Registry
+make schemas         # List schemas in Apicurio Registry
 make ui              # Open Kafka UI
 ```
 
@@ -123,17 +164,15 @@ make ui              # Open Kafka UI
 
 ```
 cdc-poc/
-├── docker-compose.yml              # All services
-├── debezium-connector.json         # CDC configuration
+├── docker-compose.yml              # All services (Strimzi Kafka, Apicurio, etc.)
+├── Dockerfile.connect              # Custom Kafka Connect image with Apicurio support
+├── debezium-connector.json         # CDC configuration (Apicurio converters)
 ├── init-db.sql                     # Sample database
 ├── setup-connector.sh              # Deploy connector
 ├── Makefile                        # Convenience commands
 └── consumer/
-    ├── main.go                     # Go consumer (Watermill + Avro)
-    ├── fetch-and-generate.sh       # Auto-fetch schemas from Registry
-    ├── watch-schemas.sh            # Monitor & auto-regenerate
-    ├── schemas/                    # Fetched .avsc files
-    └── generated/                  # Generated Go code
+    ├── main.go                     # Go consumer (Sarama + goavro)
+    └── go.mod                      # Go dependencies
 ```
 
 ## Troubleshooting
@@ -141,12 +180,11 @@ cdc-poc/
 **Consumer fails to start:**
 ```bash
 cd consumer
-./fetch-and-generate.sh  # Fetch schemas first
 go mod download
 go run main.go
 ```
 
-**No schemas in Registry:**
+**No schemas in Apicurio Registry:**
 ```bash
 # Ensure connector is running
 curl http://localhost:8083/connectors/postgres-connector/status
@@ -154,14 +192,19 @@ curl http://localhost:8083/connectors/postgres-connector/status
 # Trigger a change to create schemas
 make test-insert
 
-# Check schemas
-curl http://localhost:8081/subjects
+# Check schemas in Apicurio
+curl http://localhost:8081/apis/registry/v2/search/artifacts
 ```
 
-**Schema changes not detected:**
+**Check Apicurio Registry health:**
 ```bash
-# Manually fetch latest schemas
-cd consumer && ./fetch-and-generate.sh
+curl http://localhost:8081/apis/registry/v2/system/info
+```
+
+**View schemas by global ID:**
+```bash
+# Get schema with global ID 1
+curl http://localhost:8081/apis/registry/v2/ids/globalIds/1
 ```
 
 ## Cleanup
@@ -189,8 +232,10 @@ If you insert, update, or delete customer ID=123, all events will have the same 
 ## References
 
 - [Debezium](https://debezium.io/) - CDC platform
-- [Watermill](https://watermill.io/) - Go event streaming
-- [gogen-avro](https://github.com/actgardner/gogen-avro) - Avro code generation
+- [Strimzi](https://strimzi.io/) - Kafka on Kubernetes and Docker
+- [Apicurio Registry](https://www.apicur.io/registry/) - Open-source schema registry
+- [Sarama](https://github.com/Shopify/sarama) - Go Kafka client
+- [goavro](https://github.com/linkedin/goavro) - Avro for Go
 
 ## Architecture
 
@@ -199,35 +244,34 @@ PostgreSQL (with logical replication)
     ↓
 Debezium Connector (Kafka Connect)
     ↓
-Kafka Topics (with Avro serialization)
+Strimzi Kafka Topics (with Avro serialization)
     ↓
-Schema Registry (Avro schemas)
+Apicurio Registry (Avro schemas stored with global IDs)
     ↓
-Consumer Applications (Node.js / Python)
+Consumer Applications (Go with Sarama)
 ```
 
 ## Components
 
 1. **PostgreSQL** - Database with sample tables (customers, orders, order_items)
 2. **Zookeeper** - Coordination service for Kafka
-3. **Kafka** - Message broker
-4. **Schema Registry** - Manages Avro schemas
-5. **Kafka Connect** - Runs Debezium PostgreSQL connector
+3. **Strimzi Kafka** - Open-source Kafka distribution optimized for containers
+4. **Apicurio Registry** - Schema registry with REST API and UI
+5. **Kafka Connect** - Runs Debezium PostgreSQL connector with Apicurio converters
 6. **Kafka UI** - Web interface for monitoring
-7. **Consumer Application** - Go-based consumer with Avro support
+7. **Consumer Application** - Go-based consumer with Sarama and goavro
 
 ## Prerequisites
 
 - Docker and Docker Compose
 - Go 1.21 or higher (for running the consumer)
-- gogen-avro (for generating Go code from Avro schemas)
 - curl and jq (for setup script)
 
-### Installing Go Tools
+### Installing Go Dependencies
 
 ```bash
-# Install gogen-avro for Avro code generation
-go install github.com/actgardner/gogen-avro/v10/cmd/...@latest
+cd consumer
+go mod download
 ```
 
 ## Quick Start
@@ -296,7 +340,10 @@ You should see topics like:
 
 ```bash
 # List all schemas
-curl http://localhost:8081/subjects
+curl http://localhost:8081/apis/registry/v2/search/artifacts
+
+# Get specific schema
+curl http://localhost:8081/apis/registry/v2/ids/globalIds/1
 ```
 
 #### Access Kafka UI
@@ -312,9 +359,6 @@ Open http://localhost:8080 in your browser to view:
 ```bash
 cd consumer
 
-# Generate Go code from Avro schemas
-./generate.sh
-
 # Install Go dependencies
 go mod download
 
@@ -323,6 +367,13 @@ go run main.go
 ```
 
 The consumer will connect to Kafka and start displaying CDC events in real-time.
+
+The consumer automatically:
+1. Extracts schema global IDs from Kafka message headers
+2. Fetches schemas from Apicurio Registry
+3. Caches schemas in memory
+4. Deserializes Avro binary data
+5. Displays formatted CDC events
 
 ### 5. Test CDC
 
@@ -385,10 +436,11 @@ Example event structure:
 
 ## Debezium Connector Configuration
 
-The connector is configured to:
+The connector is configured to work with Apicurio Registry:
 - Capture changes from `customers`, `orders`, and `order_items` tables
 - Use Avro format for both keys and values
-- Store schemas in Schema Registry
+- Store schemas in Apicurio Registry
+- Store schema IDs in Kafka message headers (Apicurio approach)
 - Use PostgreSQL's native `pgoutput` plugin
 - Transform events to extract the new record state
 - Include operation metadata in the output
@@ -399,8 +451,14 @@ Key configuration options in `debezium-connector.json`:
 {
   "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
   "plugin.name": "pgoutput",
-  "key.converter": "io.confluent.connect.avro.AvroConverter",
-  "value.converter": "io.confluent.connect.avro.AvroConverter",
+  "key.converter": "io.apicurio.registry.utils.converter.AvroConverter",
+  "key.converter.apicurio.registry.url": "http://schema-registry:8080/apis/registry/v2",
+  "key.converter.apicurio.registry.auto-register": "true",
+  "key.converter.apicurio.registry.as-confluent": "true",
+  "value.converter": "io.apicurio.registry.utils.converter.AvroConverter",
+  "value.converter.apicurio.registry.url": "http://schema-registry:8080/apis/registry/v2",
+  "value.converter.apicurio.registry.auto-register": "true",
+  "value.converter.apicurio.registry.as-confluent": "true",
   "transforms": "unwrap",
   "snapshot.mode": "initial"
 }
